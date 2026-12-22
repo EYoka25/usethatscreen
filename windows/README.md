@@ -69,6 +69,22 @@ To connect in the other direction over Tailscale, copy the Android device's IPv4
 Tailscale and enter it in the Windows app's **Wi-Fi** section. Windows adds successful manual
 connections to **Saved connections**, where you can connect again or edit their names.
 
+#### Several tablets, saved settings, startup
+
+- Settings are saved in `%APPDATA%\UseThatScreen\settings.json`. USB auto-connect is on by default.
+- With the monitor dropdown on **Auto**, each connected tablet gets its own free virtual screen. The
+  tablet-to-screen assignment is remembered by the tablet's ADB serial and the screen's display path.
+  A screen that another tablet normally uses is taken only when no other virtual screen is free, and
+  that stand-in choice is not saved. Only a hand-picked monitor is used for the next connection and is
+  not saved either. The Android *Mirror* setting still shows the main screen.
+- If the driver is installed but Windows has hidden its screens (a cloned or disabled topology), the app
+  asks Windows to extend the desktop up to four times (15 seconds apart). Turn this off with **Bring back
+  virtual screens automatically**. **Repair displays** does it once on demand. It overrides a Duplicate
+  or "show only on 1" choice, which is why it only runs while no virtual screen is active.
+- If `settings.json` cannot be read, it is renamed to `settings.json.bad` and defaults are used.
+- **Start Use That Screen when Windows starts** adds or removes the app under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. No administrator rights are needed.
+
 ### Updating and uninstalling
 
 Run the setup over your installation to keep Windows pairing and connection history. Uninstalling
@@ -124,6 +140,16 @@ MikeTheTech) when that driver is installed.
 3. In *Settings → System → Display*, place the new monitor next to your main display.
 4. Run `usethatscreen-win list`. The driver's monitor is marked `[Virtual Display Driver]`.
 
+**One-click tablet setup.** The installer also adds `Setup-Tablets.cmd` (Start menu: *Set up tablet screens*,
+or the button in the app). With your tablets connected over USB it reads each panel size, adds that
+size in both orientations to the driver, makes sure there is one virtual screen per tablet, reloads
+the driver and switches Windows to *Extend*. It is safe to run again and asks for administrator
+permission once. `Setup-Tablets.ps1 -DryRun` only shows what would change; `-Mode 1920x1200@60` adds a
+size by hand; `-Screens 3` sets the number of virtual screens. Only USB devices are counted (wireless adb
+and emulators are skipped, a phone on USB counts as a tablet: use `-Screens` to override). If an earlier
+run changed the driver but could not reload it, the next run finishes the reload. Its log is
+`%LOCALAPPDATA%\UseThatScreen\setup-tablets.log`.
+
 The Windows installer's **Add Android tablet & phone resolutions** option adds common sizes in
 both orientations. To stay within a 90-mode budget, it removes global refresh rates above
 120 Hz, starting with the highest, as needed. If the result would still exceed 90 modes,
@@ -132,12 +158,17 @@ the installer leaves the configuration file unchanged. Reload the driver after a
 On each stream, usethatscreen-win:
 
 - picks that monitor automatically (unless the client asks to mirror or `--monitor` is given);
-- keeps the Windows display mode for portrait or rotated monitors and scales the image to fit the stream.
-  Portrait streams also fit within the client's advertised decoder width and height limits;
-- for unrotated landscape monitors, switches to the stream size with `ChangeDisplaySettingsEx` if the
-  driver offers that mode (the registry mode comes back when the session ends);
-- if the driver lacks the mode, keeps the monitor's current mode, scales into the stream and sends
-  NOTICE 4.
+- keeps the Windows display mode for monitors that Windows itself rotates and scales the image to fit the
+  stream. Portrait streams also fit within the client's advertised decoder width and height limits;
+- otherwise switches the virtual display with `ChangeDisplaySettingsEx` to the driver mode with the same
+  orientation and the closest aspect ratio, pixel area and refresh rate (an exact match wins). When the
+  tablet rotates (Android *Follow device rotation*), the Windows desktop changes between portrait and
+  landscape. The registry mode comes back when the session ends;
+- if the driver has no mode in the requested orientation, keeps the monitor's current mode, scales into the
+  stream and sends NOTICE 4.
+
+Known limitation: when one tablet rotates, Windows may move the screens of the other virtual displays.
+A tablet that is already streaming keeps its old touch mapping until it reconnects.
 
 The monitor is recognized by its default EDID: PnP id `MTT`, product `0x1337`, name
 "VDD by MTT". A custom EDID loaded into the driver hides it, so use `--monitor N` in that case.
