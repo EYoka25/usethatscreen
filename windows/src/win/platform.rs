@@ -21,6 +21,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 pub struct WinPlatform {
     monitor_choice: Option<usize>,
+    /// Virtual screen reserved for this tablet; used only when the tablet wants an extended desktop.
+    virtual_hint: Option<usize>,
     injector: Injector,
     clipboard: Option<Clipboard>,
     /// GDI name of a display whose mode this session changed.
@@ -50,6 +52,7 @@ impl WinPlatform {
             .ok();
         Ok(WinPlatform {
             monitor_choice,
+            virtual_hint: None,
             injector: Injector::new(),
             clipboard,
             mode_changed: None,
@@ -59,6 +62,12 @@ impl WinPlatform {
         })
     }
 
+    /// Reserve a specific virtual screen for this session (several tablets, one screen each).
+    pub fn with_virtual_hint(mut self, hint: Option<usize>) -> WinPlatform {
+        self.virtual_hint = hint;
+        self
+    }
+
     fn pick(&self, monitors: &[Monitor], mirror: bool) -> usize {
         if let Some(i) = self.monitor_choice {
             return i;
@@ -66,6 +75,11 @@ impl WinPlatform {
         let primary = monitors.iter().position(|m| m.primary).unwrap_or(0);
         if mirror {
             return primary;
+        }
+        if let Some(i) = self.virtual_hint {
+            if monitors.get(i).is_some_and(|m| m.virtual_display) {
+                return i;
+            }
         }
         monitors
             .iter()
@@ -132,10 +146,12 @@ impl Platform for WinPlatform {
         }
 
         let (mut w, mut h) = (plan.width, plan.height);
-        // Keep the user's mode on rotated displays. Driver modes can reset the orientation.
+        // Follow the client's orientation on the virtual display. A portrait CONFIG_REQ after
+        // device rotation must select a portrait driver mode, and rotating back must restore a
+        // landscape mode. Avoid changing Windows outputs that report an explicit rotation because
+        // changing their mode can reset that rotation.
         if extend
             && m.rotation.0 <= DXGI_MODE_ROTATION_IDENTITY.0
-            && m.rect.w >= m.rect.h
             && (m.rect.w as u32, m.rect.h as u32) != (w, h)
         {
             if monitors::set_mode(&m.gdi_name, w, h, plan.fps) {
