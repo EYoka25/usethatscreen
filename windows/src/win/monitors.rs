@@ -53,6 +53,17 @@ impl fmt::Display for Monitor {
     }
 }
 
+/// Ask Windows to extend the desktop (like Win+P > Extend). This brings VDD outputs back when
+/// Windows has left them disabled or cloned after a display reconnect. It overrides a deliberate
+/// duplicate or single-screen choice, so callers use it only when no virtual screen is active.
+pub fn restore_extended_topology() -> anyhow::Result<()> {
+    let result = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if result != 0 {
+        anyhow::bail!("SetDisplayConfig could not restore Extend topology (Win32 error {result})");
+    }
+    Ok(())
+}
+
 struct TargetName {
     friendly: String,
     path: String,
@@ -189,11 +200,15 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Switches `gdi_name` to `w x h` (preferring `hz`) without saving it to the registry, if the
-/// driver offers such a mode. Returns true on success; [`restore_mode`] goes back to the registry mode.
+/// Switches `gdi_name` to the best driver mode for `w x h` and `hz` without saving it to the
+/// registry. It prefers the requested orientation and aspect ratio, then the nearest pixel area
+/// and refresh rate. Returns true on success; [`restore_mode`] goes back to the registry mode.
 pub fn set_mode(gdi_name: &str, w: u32, h: u32, hz: u32) -> bool {
     let name = to_wide(gdi_name);
-    let mut best: Option<DEVMODEW> = None;
+    let requested_portrait = h > w;
+    let requested_aspect = w as f64 / h.max(1) as f64;
+    let requested_area = (w as f64) * (h as f64);
+    let mut best: Option<(DEVMODEW, (f64, f64, u64))> = None;
     unsafe {
         let mut i = 0;
         loop {
@@ -211,17 +226,32 @@ pub fn set_mode(gdi_name: &str, w: u32, h: u32, hz: u32) -> bool {
                 break;
             }
             i += 1;
-            if dm.dmPelsWidth == w && dm.dmPelsHeight == h {
-                let better = best.is_none_or(|b| {
-                    (dm.dmDisplayFrequency as i64 - hz as i64).abs()
-                        < (b.dmDisplayFrequency as i64 - hz as i64).abs()
-                });
-                if better {
-                    best = Some(dm);
-                }
+            if dm.dmPelsWidth == 0
+                || dm.dmPelsHeight == 0
+                || (dm.dmPelsHeight > dm.dmPelsWidth) != requested_portrait
+            {
+                continue;
+            }
+            let aspect = dm.dmPelsWidth as f64 / dm.dmPelsHeight as f64;
+            let area = (dm.dmPelsWidth as f64) * (dm.dmPelsHeight as f64);
+            let score = (
+                (aspect - requested_aspect).abs(),
+                (area / requested_area.max(1.0)).ln().abs(),
+                (dm.dmDisplayFrequency as i64 - hz as i64).unsigned_abs(),
+            );
+            let better = best.as_ref().is_none_or(|(_, old)| {
+                score.0.total_cmp(&old.0).is_lt()
+                    || (score.0.total_cmp(&old.0).is_eq()
+                        && (score.1.total_cmp(&old.1).is_lt()
+                            || (score.1.total_cmp(&old.1).is_eq() && score.2 < old.2)))
+            });
+            if better {
+                best = Some((dm, score));
             }
         }
-        let Some(mut dm) = best else { return false };
+        let Some((mut dm, _)) = best else {
+            return false;
+        };
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
         ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), None, CDS_TYPE(0), None)
             == DISP_CHANGE_SUCCESSFUL

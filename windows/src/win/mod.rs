@@ -6,6 +6,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod encoder;
 pub mod input;
+pub mod layout;
 pub mod monitors;
 pub mod platform;
 

@@ -5,9 +5,10 @@ use super::capture::{Capture, Captured};
 use super::clipboard::Clipboard;
 use super::encoder::{Encoder, EncoderConfig};
 use super::input::Injector;
+use super::layout;
 use super::monitors::{self, Monitor};
 use super::{audio, ComGuard};
-use crate::input::InputTarget;
+use crate::input::{InputTarget, Rect};
 use crate::negotiate::{auto_bitrate, fit_aspect};
 use crate::platform::{
     AudioStream, EncodedFrame, FrameSink, OpenedStream, Platform, StreamRequest, VideoPipeline,
@@ -19,8 +20,23 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
+/// The captured monitor, re-checked about once a second: when the screen arrangement changes
+/// (another tablet rotates, Windows moves a screen), input must follow the monitor.
+struct TargetWatch {
+    path: String,
+    gdi_name: String,
+    rect: Rect,
+    stream_w: u32,
+    stream_h: u32,
+    checked: Instant,
+}
+
 pub struct WinPlatform {
     monitor_choice: Option<usize>,
+    /// Monitor path of the virtual screen reserved for this tablet; used only when the tablet
+    /// wants an extended desktop. A path (not a list index) stays valid when screens come and go.
+    virtual_hint: Option<String>,
+    target_watch: Option<TargetWatch>,
     injector: Injector,
     clipboard: Option<Clipboard>,
     /// GDI name of a display whose mode this session changed.
@@ -50,6 +66,8 @@ impl WinPlatform {
             .ok();
         Ok(WinPlatform {
             monitor_choice,
+            virtual_hint: None,
+            target_watch: None,
             injector: Injector::new(),
             clipboard,
             mode_changed: None,
@@ -59,6 +77,12 @@ impl WinPlatform {
         })
     }
 
+    /// Reserve a specific virtual screen for this session (several tablets, one screen each).
+    pub fn with_virtual_hint(mut self, hint: Option<String>) -> WinPlatform {
+        self.virtual_hint = hint;
+        self
+    }
+
     fn pick(&self, monitors: &[Monitor], mirror: bool) -> usize {
         if let Some(i) = self.monitor_choice {
             return i;
@@ -66,6 +90,14 @@ impl WinPlatform {
         let primary = monitors.iter().position(|m| m.primary).unwrap_or(0);
         if mirror {
             return primary;
+        }
+        if let Some(path) = self.virtual_hint.as_deref().filter(|p| !p.is_empty()) {
+            if let Some(i) = monitors
+                .iter()
+                .position(|m| m.virtual_display && m.device_path.eq_ignore_ascii_case(path))
+            {
+                return i;
+            }
         }
         monitors
             .iter()
@@ -132,10 +164,12 @@ impl Platform for WinPlatform {
         }
 
         let (mut w, mut h) = (plan.width, plan.height);
-        // Keep the user's mode on rotated displays. Driver modes can reset the orientation.
+        // Follow the client's orientation on the virtual display. A portrait CONFIG_REQ after
+        // device rotation must select a portrait driver mode, and rotating back must restore a
+        // landscape mode. Avoid changing Windows outputs that report an explicit rotation because
+        // changing their mode can reset that rotation.
         if extend
             && m.rotation.0 <= DXGI_MODE_ROTATION_IDENTITY.0
-            && m.rect.w >= m.rect.h
             && (m.rect.w as u32, m.rect.h as u32) != (w, h)
         {
             if monitors::set_mode(&m.gdi_name, w, h, plan.fps) {
@@ -257,6 +291,14 @@ impl Platform for WinPlatform {
             stream_w: w,
             stream_h: h,
         }));
+        self.target_watch = Some(TargetWatch {
+            path: m.device_path.clone(),
+            gdi_name: m.gdi_name.clone(),
+            rect: m.rect,
+            stream_w: w,
+            stream_h: h,
+            checked: Instant::now(),
+        });
         self.notices = Some(sink);
         let source = format!(
             "{} ({}) via {}",
@@ -280,6 +322,10 @@ impl Platform for WinPlatform {
                 capture,
                 encoder,
                 interval: Duration::from_secs(1) / fps.max(1),
+                monitor_path: m.device_path.clone(),
+                monitor_gdi: m.gdi_name.clone(),
+                last_presence_check: Instant::now(),
+                missing_checks: 0,
                 next_capture: None,
                 last_change: None,
                 idle_repeats_left: 0,
@@ -294,6 +340,21 @@ impl Platform for WinPlatform {
 
     fn input_tick(&mut self) {
         self.injector.tick();
+        if let Some(watch) = &mut self.target_watch {
+            if watch.checked.elapsed() >= Duration::from_secs(1) {
+                watch.checked = Instant::now();
+                if let Some(rect) = layout::rect_of(&watch.path, &watch.gdi_name) {
+                    if rect != watch.rect {
+                        watch.rect = rect;
+                        self.injector.set_target(Some(InputTarget {
+                            monitor: rect,
+                            stream_w: watch.stream_w,
+                            stream_h: watch.stream_h,
+                        }));
+                    }
+                }
+            }
+        }
         if let Some(c) = &self.clipboard {
             c.pump();
         }
@@ -330,6 +391,7 @@ impl Platform for WinPlatform {
     fn end_session(&mut self) {
         self.injector.reset();
         self.injector.set_target(None);
+        self.target_watch = None;
         if let Some(gdi) = self.mode_changed.take() {
             monitors::restore_mode(&gdi);
         }
@@ -346,6 +408,11 @@ struct WinPipeline {
     capture: Capture,
     encoder: Encoder,
     interval: Duration,
+    /// The captured monitor, to notice when it is removed (for example a driver disabled in Device Manager).
+    monitor_path: String,
+    monitor_gdi: String,
+    last_presence_check: Instant,
+    missing_checks: u32,
     next_capture: Option<Instant>,
     last_change: Option<Instant>,
     idle_repeats_left: u32,
@@ -360,6 +427,27 @@ impl VideoPipeline for WinPipeline {
     fn next_frame(&mut self, force_keyframe: bool) -> anyhow::Result<Option<EncodedFrame>> {
         if self._com.is_none() {
             self._com = Some(ComGuard::new());
+        }
+        if let Some(lost) = self.capture.lost_for() {
+            // The output stopped delivering frames. If the monitor itself is gone, end the stream
+            // now: a capture and encoder left running on a removed display make Windows wait for
+            // them and stall the desktop.
+            if lost >= Duration::from_secs(2)
+                && self.last_presence_check.elapsed() >= Duration::from_secs(2)
+            {
+                self.last_presence_check = Instant::now();
+                if layout::rect_of(&self.monitor_path, &self.monitor_gdi).is_none() {
+                    // Twice in a row, so a display that is only changing mode is not mistaken for a removed one.
+                    self.missing_checks += 1;
+                    if self.missing_checks >= 2 {
+                        bail!("The display this tablet was using was removed or switched off. Connect the tablet again when the virtual display is back.");
+                    }
+                } else {
+                    self.missing_checks = 0;
+                }
+            }
+        } else {
+            self.missing_checks = 0;
         }
         let now = Instant::now();
         let scheduled = self.next_capture.unwrap_or(now);

@@ -63,6 +63,9 @@ pub struct Capture {
     capture_cursor_shape: Option<CursorImage>,
     shape_buf: Vec<u8>,
     sent_pos: Option<CursorPos>,
+    /// Set while the output duplication is unavailable (display removed, mode change, secure desktop).
+    lost_since: Option<std::time::Instant>,
+    next_retry: std::time::Instant,
 }
 
 impl Capture {
@@ -113,9 +116,16 @@ impl Capture {
             capture_cursor_shape: None,
             shape_buf: Vec::new(),
             sent_pos: None,
+            lost_since: None,
+            next_retry: std::time::Instant::now(),
         };
         c.duplicate()?;
         Ok(c)
+    }
+
+    /// How long the output duplication has been unavailable, or `None` while frames flow.
+    pub fn lost_for(&self) -> Option<std::time::Duration> {
+        self.lost_since.map(|t| t.elapsed())
     }
 
     /// (Re)creates the duplication and, when the desktop size changed, the conversion resources.
@@ -335,11 +345,20 @@ impl Capture {
     pub fn capture(&mut self, timeout_ms: u32, force: bool) -> anyhow::Result<Captured> {
         let mut changed = false;
         if self.dup.is_none() {
-            // Lost to a mode change or the secure desktop; retry until it comes back.
-            if self.duplicate().is_err() {
+            // Lost to a mode change or the secure desktop; retry until it comes back. Each attempt
+            // is a call into the display stack, so retry about four times a second, not every frame.
+            let now = std::time::Instant::now();
+            let lost_since = *self.lost_since.get_or_insert(now);
+            if lost_since != now && now < self.next_retry {
                 std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
                 return Ok(Captured::Unchanged);
             }
+            if self.duplicate().is_err() {
+                self.next_retry = now + std::time::Duration::from_millis(250);
+                std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+                return Ok(Captured::Unchanged);
+            }
+            self.lost_since = None;
         }
         let dup = self.dup.clone().expect("duplication");
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -356,6 +375,7 @@ impl Capture {
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_INVALID_CALL => {
                 crate::debug!("desktop duplication lost ({e}); recreating");
                 self.dup = None;
+                self.lost_since.get_or_insert_with(std::time::Instant::now);
                 return Ok(Captured::Unchanged);
             }
             Err(e) => return Err(e).context("AcquireNextFrame"),

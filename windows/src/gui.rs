@@ -22,12 +22,15 @@ mod app {
     use usethatscreen::pairing::{PairedDevice, PairingStore, SavedConnection};
     use usethatscreen::proto::messages::{bye, Codec, DEFAULT_PORT};
     use usethatscreen::session::{self, SessionConfig, SessionHandle, SessionState, StreamInfo};
+    use usethatscreen::win::layout;
     use usethatscreen::win::monitors;
     use usethatscreen::{info, warn};
     use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
-    use std::collections::{BTreeMap, HashMap};
+    use serde::{Deserialize, Serialize};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::fs;
     use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
     use std::sync::{Arc, Mutex};
@@ -40,6 +43,182 @@ mod app {
     const APP_NAME: &str = "Use That Screen";
     const SETUP_URL: &str = "https://usethatscreen.com/#setup";
     const VDD_URL: &str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
+    const VDD_SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+    /// Windows can leave the VDD outputs disabled or cloned after a reconnect or reboot. The host
+    /// tries to restore Extend a few times after it starts (the driver may not be ready at sign-in),
+    /// then stops. The "Repair displays" button runs one more attempt on demand.
+    const TOPOLOGY_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+    const TOPOLOGY_AUTO_ATTEMPTS: u8 = 4;
+    /// Automatic repair only runs this long after the app starts, and never while a tablet is
+    /// streaming. Later display changes (a driver switched off on purpose, say) are left alone.
+    const TOPOLOGY_AUTO_WINDOW: Duration = Duration::from_secs(120);
+    /// Value name under HKCU\...\Run. The installer's "autostart" task uses the same name.
+    const AUTOSTART_VALUE: &str = "UseThatScreen";
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(default)]
+    struct HostPreferences {
+        auto_connect_usb: bool,
+        allow_paired_wifi: bool,
+        preferred_codec: Option<String>,
+        stream_audio: bool,
+        sync_clipboard: bool,
+        verbose_logs: bool,
+        dark_mode: Option<bool>,
+        device_monitor_paths: HashMap<String, String>,
+        repair_displays: bool,
+        remember_layout: bool,
+    }
+
+    impl Default for HostPreferences {
+        fn default() -> Self {
+            Self {
+                auto_connect_usb: true,
+                allow_paired_wifi: false,
+                preferred_codec: None,
+                stream_audio: true,
+                sync_clipboard: true,
+                verbose_logs: false,
+                dark_mode: None,
+                device_monitor_paths: HashMap::new(),
+                repair_displays: true,
+                remember_layout: true,
+            }
+        }
+    }
+
+    impl HostPreferences {
+        fn path() -> PathBuf {
+            PairingStore::default_path().with_file_name("settings.json")
+        }
+
+        fn load() -> Self {
+            match fs::read(Self::path()) {
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(preferences) => preferences,
+                    Err(error) => {
+                        warn!("Could not read saved host settings; using defaults: {error}");
+                        // Keep the damaged file instead of overwriting it with defaults later.
+                        let _ = fs::rename(Self::path(), Self::path().with_extension("json.bad"));
+                        Self::default()
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+                Err(error) => {
+                    warn!("Could not read saved host settings; using defaults: {error}");
+                    Self::default()
+                }
+            }
+        }
+
+        fn save(&self) -> std::io::Result<()> {
+            let path = Self::path();
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let temporary = path.with_file_name("settings.json.tmp");
+            let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+            fs::write(&temporary, &bytes)?;
+            match fs::rename(&temporary, &path) {
+                Ok(()) => Ok(()),
+                Err(_) if path.exists() => {
+                    fs::write(&path, &bytes)?;
+                    let _ = fs::remove_file(temporary);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    fn codec_preference(codec: Option<Codec>) -> Option<String> {
+        codec.map(|codec| match codec {
+            Codec::Hevc => "hevc",
+            Codec::H264 => "h264",
+            Codec::Av1 => "av1",
+        }.to_owned())
+    }
+
+    fn codec_from_preference(codec: Option<&str>) -> Option<Codec> {
+        match codec {
+            Some("hevc") => Some(Codec::Hevc),
+            Some("h264") => Some(Codec::H264),
+            Some("av1") => Some(Codec::Av1),
+            _ => None,
+        }
+    }
+
+    /// True when the VDD driver looks installed (its settings file exists) but Windows exposes no
+    /// virtual screen, which is what a cloned or disabled display topology looks like.
+    fn needs_topology_repair(monitors: &[MonitorItem]) -> bool {
+        !monitors.iter().any(|monitor| monitor.virtual_display)
+            && Path::new(VDD_SETTINGS_PATH).is_file()
+    }
+
+    /// Asks Windows to extend the desktop again and returns the refreshed monitor list.
+    fn restore_topology(monitors: Vec<MonitorItem>) -> Vec<MonitorItem> {
+        match monitors::restore_extended_topology() {
+            Ok(()) => {
+                std::thread::sleep(Duration::from_millis(350));
+                let refreshed = query_monitors();
+                if !refreshed.iter().any(|monitor| monitor.virtual_display) {
+                    warn!("Extend was restored, but no VDD monitor became active");
+                }
+                refreshed
+            }
+            Err(error) => {
+                warn!("Could not restore extended VDD displays: {error:#}");
+                monitors
+            }
+        }
+    }
+
+    /// `reg.exe` without a console window (the GUI has none of its own).
+    fn reg_command() -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = std::process::Command::new("reg.exe");
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+
+    fn autostart_enabled() -> bool {
+        reg_command()
+            .args(["query", RUN_KEY, "/v", AUTOSTART_VALUE])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Adds or removes this executable under HKCU\...\Run (no administrator rights needed).
+    fn set_autostart(enable: bool) -> std::io::Result<()> {
+        let mut command = reg_command();
+        if enable {
+            let exe = std::env::current_exe()?;
+            command.args(["add", RUN_KEY, "/v", AUTOSTART_VALUE, "/t", "REG_SZ", "/d"]);
+            command.arg(format!("\"{}\"", exe.display()));
+            command.arg("/f");
+        } else {
+            command.args(["delete", RUN_KEY, "/v", AUTOSTART_VALUE, "/f"]);
+        }
+        let status = command.status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("reg.exe exited with {status}")))
+        }
+    }
+
+    /// Which monitor a session captures. `explicit` is a monitor picked by hand in the dropdown.
+    /// `hint` is the virtual screen reserved for this tablet; it is used only when the tablet asks
+    /// to extend the desktop, so the Android "Mirror" setting still captures the main screen.
+    #[derive(Clone, Default)]
+    struct MonitorAssignment {
+        explicit: Option<usize>,
+        /// Monitor path (see `MonitorItem::key`) of the reserved virtual screen.
+        hint: Option<String>,
+    }
 
     enum Endpoint {
         Dial(SocketAddr),
@@ -128,6 +307,7 @@ mod app {
     struct MonitorItem {
         index: usize,
         gdi_name: String,
+        device_path: String,
         friendly_name: String,
         width: i32,
         height: i32,
@@ -136,6 +316,14 @@ mod app {
     }
 
     impl MonitorItem {
+        fn key(&self) -> String {
+            if self.device_path.is_empty() {
+                self.gdi_name.clone()
+            } else {
+                self.device_path.clone()
+            }
+        }
+
         fn label(&self) -> String {
             let name = if self.friendly_name.is_empty() {
                 self.gdi_name.as_str()
@@ -205,6 +393,8 @@ mod app {
         usb_snapshot: Arc<Mutex<UsbSnapshot>>,
         usb_stop: Arc<AtomicBool>,
         monitors: Vec<MonitorItem>,
+        preferences: HostPreferences,
+        session_monitor_paths: HashMap<String, String>,
 
         // Sessions & pairing
         sessions: BTreeMap<String, ActiveSession>,
@@ -215,6 +405,7 @@ mod app {
 
         // Settings
         auto_connect_usb: bool,
+        allow_paired_wifi: bool,
         selected_monitor: Option<usize>,
         preferred_codec: Option<Codec>,
         stream_audio: bool,
@@ -230,6 +421,14 @@ mod app {
         quitting: bool,
         last_auto_connect_check: Instant,
         last_monitor_refresh: Instant,
+        last_topology_repair: Instant,
+        topology_attempts: u8,
+        repair_displays: bool,
+        remember_layout: bool,
+        app_started: Instant,
+        autostart: bool,
+        /// `Setup-Tablets.cmd` next to the executable (installed by the setup program).
+        tablet_setup_script: Option<PathBuf>,
     }
 
     pub fn run() -> eframe::Result<()> {
@@ -258,11 +457,13 @@ mod app {
     impl UseThatScreenApp {
         fn new(cc: &eframe::CreationContext<'_>) -> Self {
             install_fonts(&cc.egui_ctx);
-            let dark_mode = match cc.egui_ctx.system_theme() {
+            let preferences = HostPreferences::load();
+            let system_dark_mode = match cc.egui_ctx.system_theme() {
                 Some(egui::Theme::Dark) => true,
                 Some(egui::Theme::Light) => false,
                 None => cc.egui_ctx.style().visuals.dark_mode,
             };
+            let dark_mode = preferences.dark_mode.unwrap_or(system_dark_mode);
             apply_theme(
                 &cc.egui_ctx,
                 if dark_mode {
@@ -298,7 +499,14 @@ mod app {
                 quit_id,
             );
 
-            let monitors = query_monitors();
+            layout::start(preferences.remember_layout);
+            let mut monitors = query_monitors();
+            let mut topology_attempts = 0;
+            let repair_displays = preferences.repair_displays;
+            if repair_displays && needs_topology_repair(&monitors) {
+                monitors = restore_topology(monitors);
+                topology_attempts = 1;
+            }
             let store = PairingStore::open(PairingStore::default_path()).ok();
             let paired_devices = store
                 .as_ref()
@@ -310,7 +518,7 @@ mod app {
 
             info!("Use That Screen GUI started");
 
-            Self {
+            let mut app = Self {
                 ctx: cc.egui_ctx.clone(),
                 tx,
                 rx,
@@ -323,18 +531,21 @@ mod app {
                 usb_snapshot,
                 usb_stop,
                 monitors,
+                preferences: preferences.clone(),
+                session_monitor_paths: HashMap::new(),
                 sessions: BTreeMap::new(),
                 usb_retry_after: HashMap::new(),
                 pairing_prompt: None,
                 paired_devices,
                 incoming: None,
                 last_error: None,
-                auto_connect_usb: true,
+                auto_connect_usb: preferences.auto_connect_usb,
+                allow_paired_wifi: preferences.allow_paired_wifi,
                 selected_monitor: None,
-                preferred_codec: None,
-                stream_audio: true,
-                sync_clipboard: true,
-                verbose_logs: false,
+                preferred_codec: codec_from_preference(preferences.preferred_codec.as_deref()),
+                stream_audio: preferences.stream_audio,
+                sync_clipboard: preferences.sync_clipboard,
+                verbose_logs: preferences.verbose_logs,
                 manual_address: String::new(),
                 saved_connections,
                 editing_connection: None,
@@ -343,7 +554,24 @@ mod app {
                 quitting: false,
                 last_auto_connect_check: Instant::now() - Duration::from_secs(5),
                 last_monitor_refresh: Instant::now(),
+                last_topology_repair: Instant::now(),
+                topology_attempts,
+                repair_displays,
+                remember_layout: preferences.remember_layout,
+                app_started: Instant::now(),
+                autostart: autostart_enabled(),
+                tablet_setup_script: std::env::current_exe()
+                    .ok()
+                    .map(|exe| exe.with_file_name("Setup-Tablets.cmd"))
+                    .filter(|script| script.is_file()),
+            };
+            if app.allow_paired_wifi {
+                if let Err(error) = app.listen_for_android() {
+                    warn!("Could not restore saved Wi-Fi listener: {error}");
+                    app.allow_paired_wifi = false;
+                }
             }
+            app
         }
 
         fn palette(&self) -> Palette {
@@ -351,6 +579,129 @@ mod app {
                 Palette::dark()
             } else {
                 Palette::light()
+            }
+        }
+
+        fn save_preferences(&mut self) {
+            self.preferences.auto_connect_usb = self.auto_connect_usb;
+            self.preferences.allow_paired_wifi = self.allow_paired_wifi;
+            self.preferences.preferred_codec = codec_preference(self.preferred_codec);
+            self.preferences.stream_audio = self.stream_audio;
+            self.preferences.sync_clipboard = self.sync_clipboard;
+            self.preferences.verbose_logs = self.verbose_logs;
+            self.preferences.repair_displays = self.repair_displays;
+            self.preferences.remember_layout = self.remember_layout;
+            if let Err(error) = self.preferences.save() {
+                warn!("Could not save host settings: {error}");
+            }
+        }
+
+        fn refresh_monitors(&mut self) {
+            let mut monitors = query_monitors();
+            if monitors.iter().any(|monitor| monitor.virtual_display) {
+                // The screens are there, so a later disappearance gets fresh repair attempts.
+                self.topology_attempts = 0;
+            }
+            if self.repair_displays
+                && self.app_started.elapsed() < TOPOLOGY_AUTO_WINDOW
+                && self.sessions.is_empty()
+                && self.topology_attempts < TOPOLOGY_AUTO_ATTEMPTS
+                && self.last_topology_repair.elapsed() >= TOPOLOGY_RETRY_INTERVAL
+                && needs_topology_repair(&monitors)
+            {
+                self.topology_attempts += 1;
+                self.last_topology_repair = Instant::now();
+                monitors = restore_topology(monitors);
+            }
+            self.apply_monitor_list(monitors);
+        }
+
+        /// Stores a fresh monitor list and keeps the dropdown selection pointing at the same screen.
+        fn apply_monitor_list(&mut self, monitors: Vec<MonitorItem>) {
+            let selected_path = self
+                .selected_monitor
+                .and_then(|index| self.monitors.get(index))
+                .map(MonitorItem::key);
+            self.selected_monitor = selected_path
+                .as_ref()
+                .and_then(|path| monitors.iter().position(|monitor| monitor.key() == *path));
+            self.monitors = monitors;
+            self.last_monitor_refresh = Instant::now();
+        }
+
+        fn monitor_for_session(&mut self, session_key: &str) -> MonitorAssignment {
+            // The window may be hidden in the tray, so the cached list can be stale: read it again.
+            self.apply_monitor_list(query_monitors());
+
+            if let Some(index) = self
+                .selected_monitor
+                .filter(|index| *index < self.monitors.len())
+            {
+                let key = self.monitors[index].key();
+                self.session_monitor_paths
+                    .insert(session_key.to_owned(), key.clone());
+                self.preferences
+                    .device_monitor_paths
+                    .insert(session_key.to_owned(), key);
+                self.save_preferences();
+                return MonitorAssignment {
+                    explicit: Some(index),
+                    hint: None,
+                };
+            }
+
+            let used: HashSet<String> = self.session_monitor_paths.values().cloned().collect();
+            // Virtual screens other tablets saved for themselves are a last resort for this one.
+            let reserved: HashSet<String> = self
+                .preferences
+                .device_monitor_paths
+                .iter()
+                .filter(|(key, _)| key.as_str() != session_key)
+                .map(|(_, path)| path.clone())
+                .collect();
+            let saved = self
+                .preferences
+                .device_monitor_paths
+                .get(session_key)
+                .cloned();
+            let preferred = saved.as_ref().and_then(|path| {
+                self.monitors.iter().position(|monitor| {
+                    monitor.virtual_display && monitor.key() == *path && !used.contains(path)
+                })
+            });
+            let unreserved = self.monitors.iter().position(|monitor| {
+                monitor.virtual_display
+                    && !used.contains(&monitor.key())
+                    && !reserved.contains(&monitor.key())
+            });
+            let fallback = self
+                .monitors
+                .iter()
+                .position(|monitor| monitor.virtual_display && !used.contains(&monitor.key()));
+            let any_virtual = self
+                .monitors
+                .iter()
+                .position(|monitor| monitor.virtual_display);
+            let honoured = preferred.or(unreserved);
+            let Some(index) = honoured.or(fallback).or(any_virtual) else {
+                return MonitorAssignment::default();
+            };
+
+            let key = self.monitors[index].key();
+            let hint = key.clone();
+            self.session_monitor_paths
+                .insert(session_key.to_owned(), key.clone());
+            // Only remember a clean assignment. A temporary stand-in must not overwrite the
+            // screen this tablet normally uses (that would swap two tablets' screens for good).
+            if honoured.is_some() && saved.as_deref() != Some(key.as_str()) {
+                self.preferences
+                    .device_monitor_paths
+                    .insert(session_key.to_owned(), key);
+                self.save_preferences();
+            }
+            MonitorAssignment {
+                explicit: None,
+                hint: Some(hint),
             }
         }
 
@@ -410,6 +761,7 @@ mod app {
                     }
                     UiEvent::SessionEnded { key, error } => {
                         self.sessions.remove(&key);
+                        self.session_monitor_paths.remove(&key);
                         if self.pairing_prompt.as_ref().is_some_and(|p| p.key == key) {
                             self.pairing_prompt = None;
                         }
@@ -498,11 +850,12 @@ mod app {
             }
             self.last_auto_connect_check = now;
 
-            let devices = self
+            let mut devices = self
                 .usb_snapshot
                 .lock()
                 .map(|s| s.devices.clone())
                 .unwrap_or_default();
+            devices.sort_by(|left, right| left.serial.cmp(&right.serial));
 
             for d in devices {
                 if d.is_network_transport() {
@@ -546,6 +899,7 @@ mod app {
                 .model
                 .clone()
                 .unwrap_or_else(|| device.serial.clone());
+            let monitor = self.monitor_for_session(&key);
             let handle = SessionHandle::default();
             self.sessions.insert(
                 key.clone(),
@@ -558,7 +912,6 @@ mod app {
 
             let serial = device.serial.clone();
             let cfg = self.session_config();
-            let monitor_idx = self.selected_monitor;
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
 
@@ -576,7 +929,7 @@ mod app {
                             Endpoint::Dial(addr),
                             key.clone(),
                             title,
-                            monitor_idx,
+                            monitor,
                             cfg,
                             handle,
                             tx.clone(),
@@ -630,6 +983,7 @@ mod app {
             self.last_error = None;
 
             let handle = SessionHandle::default();
+            let monitor = self.monitor_for_session(&key);
             self.sessions.insert(
                 key.clone(),
                 ActiveSession {
@@ -640,7 +994,6 @@ mod app {
             );
 
             let cfg = self.session_config();
-            let monitor_idx = self.selected_monitor;
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
 
@@ -652,7 +1005,7 @@ mod app {
                             endpoint()?,
                             key.clone(),
                             title,
-                            monitor_idx,
+                            monitor,
                             cfg,
                             handle,
                             tx.clone(),
@@ -667,6 +1020,15 @@ mod app {
                     ctx.request_repaint();
                 })
                 .ok();
+        }
+
+        /// One-shot repair behind the "Repair displays" button: asks Windows to extend the desktop
+        /// again so the virtual (VDD) screens come back, then re-reads the monitor list.
+        fn repair_displays_now(&mut self) {
+            self.topology_attempts = TOPOLOGY_AUTO_ATTEMPTS;
+            self.last_topology_repair = Instant::now();
+            let monitors = restore_topology(query_monitors());
+            self.apply_monitor_list(monitors);
         }
 
         fn listen_for_android(&mut self) -> std::io::Result<()> {
@@ -732,11 +1094,10 @@ mod app {
                 return;
             }
 
+            if self.last_monitor_refresh.elapsed() >= Duration::from_secs(3) {
+                self.refresh_monitors();
+            }
             if self.window_visible {
-                if self.last_monitor_refresh.elapsed() >= Duration::from_secs(3) {
-                    self.monitors = query_monitors();
-                    self.last_monitor_refresh = Instant::now();
-                }
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
 
@@ -791,7 +1152,9 @@ mod app {
                                 .clicked()
                             {
                                 self.dark_mode = !self.dark_mode;
+                                self.preferences.dark_mode = Some(self.dark_mode);
                                 apply_theme(ctx, self.palette());
+                                self.save_preferences();
                             }
                         });
                     });
@@ -992,6 +1355,7 @@ mod app {
                 })
                 .unwrap_or((false, None, Vec::new(), None));
 
+            let mut preferences_changed = false;
             section_card(ui, "USB · ADB", p, |ui| {
                 if ui
                     .checkbox(
@@ -999,10 +1363,60 @@ mod app {
                         RichText::new("Connect USB devices automatically").color(p.ink),
                     )
                     .changed()
-                    && self.auto_connect_usb
                 {
-                    self.usb_retry_after.clear();
-                    self.last_auto_connect_check = Instant::now() - Duration::from_secs(5);
+                    preferences_changed = true;
+                    if self.auto_connect_usb {
+                        self.usb_retry_after.clear();
+                        self.last_auto_connect_check = Instant::now() - Duration::from_secs(5);
+                    }
+                }
+                if ui
+                    .checkbox(
+                        &mut self.autostart,
+                        RichText::new("Start Use That Screen when Windows starts").color(p.ink),
+                    )
+                    .changed()
+                {
+                    if let Err(error) = set_autostart(self.autostart) {
+                        self.last_error = Some(format!("Could not change the startup setting: {error}"));
+                    }
+                    self.autostart = autostart_enabled();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.repair_displays,
+                        RichText::new("Bring back virtual screens automatically").color(p.ink),
+                    )
+                    .on_hover_text(
+                        "If Windows turns the virtual screens off, ask it to extend the desktop again.",
+                    )
+                    .changed()
+                {
+                    preferences_changed = true;
+                    self.topology_attempts = 0;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.remember_layout,
+                        RichText::new("Remember screen arrangement").color(p.ink),
+                    )
+                    .on_hover_text(
+                        "Keep where screens 1, 2 and 3 sit in Windows display settings and put them back after a virtual screen returns.",
+                    )
+                    .changed()
+                {
+                    layout::set_enabled(self.remember_layout);
+                    preferences_changed = true;
+                }
+                if self.remember_layout {
+                    ui.horizontal(|ui| {
+                        if ui.button("Restore layout now").clicked() {
+                            layout::restore_now();
+                        }
+                        if ui.button("Forget layout").clicked() {
+                            layout::forget();
+                        }
+                    });
                 }
                 ui.add_space(6.0);
 
@@ -1066,6 +1480,9 @@ mod app {
                     }
                 }
             });
+            if preferences_changed {
+                self.save_preferences();
+            }
         }
 
         fn render_wifi_section(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -1089,17 +1506,21 @@ mod app {
                 .map(|(id, d)| (id.clone(), d.name.clone()))
                 .collect();
 
+            let mut preferences_changed = false;
             section_card(ui, "WI-FI", p, |ui| {
-                let mut listening = self.incoming.is_some();
+                let mut listening = self.allow_paired_wifi;
                 if ui
                     .checkbox(&mut listening, "Allow paired Android devices to connect")
                     .changed()
                 {
+                    preferences_changed = true;
+                    self.allow_paired_wifi = listening;
                     if !listening {
                         self.incoming = None;
                     } else if let Err(err) = self.listen_for_android() {
                         self.last_error =
                             Some(format!("Could not listen for Android connections: {err}"));
+                        self.allow_paired_wifi = false;
                     }
                 }
                 if self.incoming.is_some() {
@@ -1148,9 +1569,10 @@ mod app {
                     );
                 } else if wifi_devices.is_empty() && offline_paired.is_empty() {
                     ui.label(
-                        RichText::new(
-                            "Searching for devices on the local network (_usethatscreen._tcp)…",
-                        )
+                        RichText::new(format!(
+                            "Searching for devices on the local network ({})…",
+                            usethatscreen::discovery::SERVICE_TYPE.trim_end_matches(".local.")
+                        ))
                         .size(12.0)
                         .color(p.muted),
                     );
@@ -1240,6 +1662,9 @@ mod app {
                     self.paired_devices = store.devices().clone();
                 }
             }
+            if preferences_changed {
+                self.save_preferences();
+            }
         }
 
         fn render_saved_connections(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -1315,6 +1740,7 @@ mod app {
 
         fn render_settings_section(&mut self, ui: &mut egui::Ui, p: Palette) {
             let has_vdd = self.has_vdd();
+            let mut preferences_changed = false;
             section_card(ui, "DISPLAY & STREAM", p, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Monitor").size(12.5).color(p.body));
@@ -1339,7 +1765,7 @@ mod app {
                         .selected_text(current_label)
                         .width(235.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(
+                            preferences_changed |= ui.selectable_value(
                                 &mut self.selected_monitor,
                                 None,
                                 if has_vdd {
@@ -1347,13 +1773,13 @@ mod app {
                                 } else {
                                     "Auto (Primary Monitor)"
                                 },
-                            );
+                            ).changed();
                             for m in &self.monitors {
-                                ui.selectable_value(
+                                preferences_changed |= ui.selectable_value(
                                     &mut self.selected_monitor,
                                     Some(m.index),
                                     m.label(),
-                                );
+                                ).changed();
                             }
                         });
 
@@ -1361,10 +1787,39 @@ mod app {
                         .on_hover_text("Refresh monitors")
                         .clicked()
                     {
-                        self.monitors = query_monitors();
-                        self.last_monitor_refresh = Instant::now();
+                        self.refresh_monitors();
                     }
                 });
+
+                if !has_vdd && Path::new(VDD_SETTINGS_PATH).is_file() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Virtual screens are hidden by Windows.")
+                                .size(11.5)
+                                .color(p.muted),
+                        );
+                        if ui.button("Repair displays").clicked() {
+                            self.repair_displays_now();
+                        }
+                    });
+                }
+
+                if let Some(script) = self.tablet_setup_script.clone() {
+                    ui.add_space(4.0);
+                    if ui
+                        .button("Set up tablet screens…")
+                        .on_hover_text(
+                            "Adds your connected tablets' resolutions and one virtual screen per \
+                             tablet. Asks for administrator permission once.",
+                        )
+                        .clicked()
+                    {
+                        if let Err(error) = std::process::Command::new(&script).spawn() {
+                            self.last_error = Some(format!("Could not start the tablet setup: {error}"));
+                        }
+                    }
+                }
 
                 ui.add_space(6.0);
 
@@ -1381,31 +1836,33 @@ mod app {
                         .selected_text(codec_label)
                         .width(150.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.preferred_codec, None, "Auto");
-                            ui.selectable_value(
+                            preferences_changed |= ui
+                                .selectable_value(&mut self.preferred_codec, None, "Auto")
+                                .changed();
+                            preferences_changed |= ui.selectable_value(
                                 &mut self.preferred_codec,
                                 Some(Codec::Hevc),
                                 "HEVC (H.265)",
-                            );
-                            ui.selectable_value(
+                            ).changed();
+                            preferences_changed |= ui.selectable_value(
                                 &mut self.preferred_codec,
                                 Some(Codec::H264),
                                 "H.264",
-                            );
+                            ).changed();
                         });
                 });
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(
+                    preferences_changed |= ui.checkbox(
                         &mut self.stream_audio,
                         RichText::new("Stream audio").color(p.ink),
-                    );
+                    ).changed();
                     ui.add_space(12.0);
-                    ui.checkbox(
+                    preferences_changed |= ui.checkbox(
                         &mut self.sync_clipboard,
                         RichText::new("Sync clipboard").color(p.ink),
-                    );
+                    ).changed();
                 });
 
                 if !has_vdd {
@@ -1444,9 +1901,13 @@ mod app {
                     });
                 }
             });
+            if preferences_changed {
+                self.save_preferences();
+            }
         }
 
         fn render_logs_section(&mut self, ui: &mut egui::Ui, p: Palette) {
+            let mut preferences_changed = false;
             egui::CollapsingHeader::new(RichText::new("Logs").size(12.5).strong().color(p.ink))
                 .default_open(false)
                 .open(if self.show_logs { Some(true) } else { None })
@@ -1459,6 +1920,7 @@ mod app {
                             )
                             .changed()
                         {
+                            preferences_changed = true;
                             usethatscreen::log::set_verbose(self.verbose_logs);
                         }
                         if outline_button_sm(ui, "Clear", p).clicked() {
@@ -1489,6 +1951,9 @@ mod app {
                                 });
                         });
                 });
+            if preferences_changed {
+                self.save_preferences();
+            }
         }
     }
 
@@ -1497,14 +1962,15 @@ mod app {
         endpoint: Endpoint,
         key: String,
         title: String,
-        monitor_idx: Option<usize>,
+        monitor: MonitorAssignment,
         cfg: SessionConfig,
         handle: SessionHandle,
         tx: Sender<UiEvent>,
         ctx: egui::Context,
     ) -> anyhow::Result<Option<String>> {
         let mut store = PairingStore::open(PairingStore::default_path())?;
-        let mut platform = usethatscreen::win::WinPlatform::new(monitor_idx)?;
+        let mut platform = usethatscreen::win::WinPlatform::new(monitor.explicit)?
+            .with_virtual_hint(monitor.hint);
 
         let prompt_tx = tx.clone();
         let prompt_ctx = ctx.clone();
@@ -1828,6 +2294,7 @@ mod app {
             .map(|(index, m)| MonitorItem {
                 index,
                 gdi_name: m.gdi_name,
+                device_path: m.device_path,
                 friendly_name: m.friendly_name,
                 width: m.rect.w,
                 height: m.rect.h,
