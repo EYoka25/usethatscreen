@@ -66,9 +66,12 @@ Source: "..\target\release\usethatscreen-win.exe"; DestDir: "{app}"; Flags: igno
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "add-vdd-resolutions.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: vddresolutions
+Source: "Setup-Tablets.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Setup-Tablets.cmd"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Use That Screen"; Filename: "{app}\usethatscreen-gui.exe"; Comment: "Turn an Android phone or tablet into a second monitor"
+Name: "{group}\Set up tablet screens"; Filename: "{app}\Setup-Tablets.cmd"; Comment: "Add tablet resolutions and virtual screens (asks for administrator permission)"
 Name: "{group}\Uninstall Use That Screen"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Use That Screen"; Filename: "{app}\usethatscreen-gui.exe"; Tasks: desktopicon
 
