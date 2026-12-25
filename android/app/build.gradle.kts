@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.usethatscreen.client"
-        minSdk = 25
+        minSdk = 24
         targetSdk = 36
         versionCode = 21
         versionName = "0.2.11"
